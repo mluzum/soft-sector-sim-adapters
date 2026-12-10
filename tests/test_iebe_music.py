@@ -532,6 +532,73 @@ def test_staged_selection():
         refused(staged(tmp / "r5", first=12, frac=1.2), "selection_first beyond n_accepted")
 
 
+def test_shared_list():
+    """A campaign-wide list (summary shared: true): coverage and
+    covered_centrality from the root attributes, no_collision draws in
+    /drawn, n_no_collision checked, failed draws binned by the point's own
+    centrality from /drawn/mult (centrality_ref for a draw without one)."""
+    # ids 10-16: ok, ok, failed (4, no mult), no_surface, ok, no_collision, hydro_failed (3)
+    drawn = ((10, 0), (11, 0), (12, 4), (13, 2), (14, 0), (15, 1), (16, 3))
+    weight = [4.0, 10.0, 4.0, 10.0, 25.0, 50.0, 10.0]
+    mult = [900.0, 500.0, np.nan, 300.0, 100.0, 0.0, 480.0]
+    cref = [2.0, 20.0, 3.0, 30.0, 60.0, 70.0, 25.0]
+
+    def shared(root, n_no=50, coverage=0.8, first=None, frac=None, with_ref=True):
+        summary = {"shared": True, "n_drawn": 320, "n_accepted": 14, "order": "rank",
+                   "selection": {"centrality_bins": [0, 10, 50]}}
+        sel = {"summary": dict(summary, n_collided=320 - n_no), "weight": weight, "centrality": [np.nan] * 7}
+        d = _standard(root, statuses=(0, 0, 2, 0), drawn=drawn, weights=[4.0, 10.0, 10.0, 25.0], selection=sel)
+        with h5py.File(d / "qn_dp0583.h5", "r+") as f:
+            f.attrs["selection"] = json.dumps(summary)          # no n_collided, coverage, b_max of its own
+            f.attrs.update(n_drawn=320, n_no_collision=n_no, n_collided=320 - n_no)
+            if coverage is not None:
+                f.attrs["coverage"] = coverage
+                f.attrs["covered_centrality"] = np.array([0.0, 100.0 * coverage])
+            if first is not None:
+                f.attrs["selection_first"], f.attrs["selection_fraction"] = np.int64(first), float(frac)
+            f["drawn"]["mult"] = np.array(mult)
+            if with_ref:
+                f["drawn"]["centrality_ref"] = np.array(cref)
+        return im.open_simulation(root)
+
+    def refused(sim, what):
+        try:
+            sim.load(583, "CE")
+            sim.anchor(583)
+        except ValueError:
+            return
+        raise AssertionError(f"{what} must be refused")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        sim = shared(tmp / "whole")
+        with warnings.catch_warnings(record=True) as w:
+            warnings.simplefilter("always")
+            a = sim.load(583, "CE")
+        # own centrality 100 x 0.8 x (weight above) / 270: ids 10, 11, 16, 13 below 10%,
+        # id 14 (10.07%) above; failed id 12 by its centrality_ref 3%.  Bin [0, 10): 38 of
+        # which 24 survive; with the references' centralities ids 11, 13, 16 would be in [10, 50).
+        f = 38.0 / 24.0
+        assert np.allclose(a["event_weights"], [4.0 * f, 10.0 * f, 10.0 * f, 25.0])
+        assert a["meta"]["shared"] and a["meta"]["n_failed"] == 2
+        assert abs(a["meta"]["n_collided_rel_error"] - 50.0 / 270.0) < 1e-12
+        assert any("relative error" in str(x.message) for x in w)
+        assert sim.anchor(583) == {"n_ref": 270 / 0.8}          # root coverage, no covered_cent
+        # staged: the first 7 of 14, n_no_collision = 50 / 0.5
+        sim = shared(tmp / "half", n_no=100, first=7, frac=0.5)
+        b = sim.load(583, "CE")
+        assert sim.anchor(583) == {"n_ref": 220 * 0.5 / 0.8}
+        assert b["meta"]["selection_fraction"] == 0.5
+        refused(shared(tmp / "r1", coverage=None), "a shared list without root coverage")
+        refused(shared(tmp / "r2", n_no=49), "an n_no_collision the listed draws do not give")
+        refused(shared(tmp / "r3", with_ref=False), "a failed draw without mult or centrality_ref")
+        # a no_collision draw in a list made for this design point
+        d = _standard(tmp / "r4", statuses=(0, 0), drawn=((10, 0), (11, 0), (12, 1)), weights=[4.0, 10.0],
+                      selection={"summary": {"coverage": 0.8, "n_collided": 300, "n_drawn": 320},
+                                 "weight": [4.0, 10.0, 4.0], "centrality": [3.0, 20.0, 6.0]})
+        refused(im.open_simulation(tmp / "r4"), "a no_collision draw in a design point's own list")
+
+
 def test_real_files_if_present():
     """pT grid of real campaign files.
 

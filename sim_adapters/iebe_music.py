@@ -103,6 +103,28 @@ The prefix is a random subsample of the accepted draws; the weights stay
 coverage.  A file without the attributes holds the whole list.  Design
 points at different stages share their first min(N1, N2) events; match
 them by event_id, never by row.
+
+A campaign-wide list (iEBE-MUSIC docs/importance_sampling.md, "One list
+for a campaign"; summary ``shared: true``) is one list for every design
+point: P depends on the event id alone (the selection at the smallest
+centrality the event has over a few reference parameter sets), so every
+point simulates the same events with the same weights.  Its file differs
+in three ways, all handled here:
+
+- ``coverage`` and ``covered_centrality`` are root attributes of the
+  design point (the summary has none; a shared file without ``coverage``
+  is refused), and ``n_collided`` = n_drawn - n_no_collision is an
+  estimate: n_no_collision is the summed weight of the listed draws that
+  did not collide at this point over ``selection_fraction`` (checked; its
+  relative error goes to ``meta["n_collided_rel_error"]``, with a warning
+  above 1e-3);
+- /drawn holds those draws with status ``no_collision``: no events;
+- /drawn/centrality is NaN, so failed draws are binned by the point's own
+  initial-state centrality, 100 x coverage x (sum of the weights of the
+  draws of larger TRENTo multiplicity, /drawn/mult) / (selection_fraction x
+  n_collided), and a draw that failed before its multiplicity came back
+  (status ``failed``, mult NaN) by /drawn/centrality_ref, the list's
+  smallest centrality over the references.
 """
 
 from __future__ import annotations
@@ -119,7 +141,7 @@ import h5py
 import numpy as np
 
 API_VERSION = 1
-__version__ = "1.5.0"
+__version__ = "1.6.0"
 
 # PDG id, short name, mass (GeV).  Order defines the species axis.
 SPECIES = [
@@ -297,10 +319,18 @@ def selection_summary(h5_path) -> dict | None:
             raise ValueError(f"{h5_path}: selection_format {fmt}, this adapter reads "
                              f"{SELECTION_FORMAT}")
         summary = json.loads(f.attrs["selection"])
-        for key in ("n_drawn", "n_collided", "n_accepted", "b_max", "selection_first", "selection_fraction"):
+        if summary.get("shared") and "coverage" not in f.attrs:
+            raise ValueError(f"{h5_path}: a campaign-wide (shared) list without the design point's "
+                             f"coverage (merge with merge_qn.py --coverage)")
+        if "coverage" in summary and "coverage" in f.attrs and \
+                abs(float(summary["coverage"]) - float(f.attrs["coverage"])) > COVERAGE_TOLERANCE:
+            raise ValueError(f"{h5_path}: selection coverage {summary['coverage']} but root attribute "
+                             f"coverage {float(f.attrs['coverage'])}")
+        for key in ("n_drawn", "n_collided", "n_no_collision", "n_accepted", "b_max", "coverage",
+                    "covered_centrality", "selection_first", "selection_fraction"):
             if key in f.attrs:
-                summary.setdefault(key, f.attrs[key].item() if hasattr(f.attrs[key], "item")
-                                   else f.attrs[key])
+                v = f.attrs[key]
+                summary.setdefault(key, v.tolist() if hasattr(v, "tolist") else v)
     return summary
 
 
@@ -427,6 +457,8 @@ def read_design_point(h5_path, variant: str | None = None, drawn_csv=None,
         return n
 
     summary = selection_summary(h5_path)
+    if summary is not None and summary.get("shared"):
+        raise ValueError(f"{h5_path}: a campaign-wide (shared) list is read from the standard output only")
     if summary is None:
         if np.any(weights != 1.0):
             raise ValueError(f"{h5_path}: events carry event_weight but the file has no "
@@ -566,6 +598,10 @@ def read_standard_output(h5_path, variant: str | None = None, include_empty: boo
         if summary is not None:
             drawn.update(weight=np.asarray(dr["weight"][:], dtype=float),
                          centrality=np.asarray(dr["centrality"][:], dtype=float))
+            if summary.get("shared"):
+                drawn["mult"] = np.asarray(dr["mult"][:], dtype=float)
+                if "centrality_ref" in dr:
+                    drawn["centrality_ref"] = np.asarray(dr["centrality_ref"][:], dtype=float)
         attrs = {k: f.attrs[k] for k in ("n_drawn", "n_collided", "n_no_collision", "n_accepted", "b_max")
                  if k in f.attrs}
         hbt = _read_hbt(g, grp, h5_path) if "hbt_num" in grp else None
@@ -605,13 +641,20 @@ def read_standard_output(h5_path, variant: str | None = None, include_empty: boo
             raise ValueError(f"{h5_path}: /events and /drawn disagree on the events' status")
         if not np.allclose(weights, drawn["weight"][rows], rtol=1e-6, atol=0.0):
             raise ValueError(f"{h5_path}: /events weights differ from /drawn")
-        lost = set(np.flatnonzero(~np.isin(drawn_status, (STATUS["ok"], STATUS["no_surface"])) & ~is_failed))
+        shared = bool(summary.get("shared"))
+        # a campaign-wide list holds draws that collide at other parameter
+        # sets but not at this one: no events, counted in n_no_collision
+        no_coll = (drawn_status == STATUS["no_collision"]) if shared else np.zeros(len(drawn_status), bool)
+        lost = set(np.flatnonzero(~np.isin(drawn_status, (STATUS["ok"], STATUS["no_surface"]))
+                                  & ~is_failed & ~no_coll))
         if lost:
             raise ValueError(f"{h5_path}: accepted draws with status "
                              f"{sorted(set(drawn_status[sorted(lost)].tolist()))}")
-        if len(set(rows.tolist())) + n_failed != len(drawn_status):
+        if len(set(rows.tolist())) + n_failed + int(no_coll.sum()) != len(drawn_status):
             raise ValueError(f"{h5_path}: accepted draws that are neither events nor failed")
         staged = staged_fraction(summary, str(h5_path))
+        if shared:
+            meta.update(shared=True, **_shared_collisions(summary, drawn["weight"][no_coll], staged, h5_path))
         if "selection_first" in summary:
             if len(drawn_status) != int(summary["selection_first"]):
                 raise ValueError(f"{h5_path}: /drawn holds {len(drawn_status)} accepted draws, "
@@ -624,8 +667,13 @@ def read_standard_output(h5_path, variant: str | None = None, include_empty: boo
                 raise ValueError(f"{h5_path}: {n_failed} accepted draws failed; re-run them "
                                  f"(or load with failed='reweight')")
             bins = (summary.get("selection") or {}).get("centrality_bins") or np.arange(0, 101, 5)
-            factor = survival_factors(drawn["centrality"], drawn["weight"], is_failed, bins)
-            share = float(drawn["weight"][is_failed].sum() / drawn["weight"].sum())
+            if shared:
+                coll = ~no_coll
+                cent = _shared_centrality(summary, drawn, coll, is_failed, staged, h5_path)
+                factor[coll] = survival_factors(cent[coll], drawn["weight"][coll], is_failed[coll], bins)
+            else:
+                factor = survival_factors(drawn["centrality"], drawn["weight"], is_failed, bins)
+            share = float(drawn["weight"][is_failed].sum() / drawn["weight"][~no_coll].sum())
             warnings.warn(f"{h5_path.name}: {n_failed} accepted draws failed ({100 * share:.2f}% of the "
                           f"weight); their weight goes to the survivors of their selection bin (largest "
                           f"factor {factor.max():.4f})", stacklevel=2)
@@ -652,6 +700,51 @@ def read_standard_output(h5_path, variant: str | None = None, include_empty: boo
     if hbt is not None:
         out["hbt"] = dict(hbt, num=hbt["num"][keep], pairs=hbt["pairs"][keep], N=hbt["N"][keep])
     return out
+
+
+def _shared_collisions(summary, w_no_collision, staged, h5_path) -> dict:
+    """A campaign-wide list's n_no_collision (the listed draws without a
+    collision here, their weight over selection_fraction, at most n_drawn)
+    checked against the file, and the relative error of n_collided."""
+    n_drawn, n_no, n_coll = (int(summary[k]) for k in ("n_drawn", "n_no_collision", "n_collided"))
+    expect = min(int(round(float(np.sum(w_no_collision)) / staged)), n_drawn)
+    if n_no != expect or n_coll != n_drawn - n_no:
+        raise ValueError(f"{h5_path}: n_no_collision {n_no}, n_collided {n_coll}: the listed draws without a "
+                         f"collision give {expect} (n_drawn {n_drawn})")
+    rel = float(np.sqrt(np.sum(np.square(w_no_collision)))) / staged / n_coll
+    if rel > 1e-3:
+        warnings.warn(f"{Path(h5_path).name}: n_collided {n_coll} is estimated from {len(w_no_collision)} listed "
+                      f"draws without a collision here, relative error {rel:.2g}: every percentile "
+                      f"carries it", stacklevel=3)
+    return {"n_collided_rel_error": rel}
+
+
+def _shared_centrality(summary, drawn, collided, failed, staged, h5_path) -> np.ndarray:
+    """The design point's own initial-state centrality (%) of the collided
+    draws of a campaign-wide list, for binning failed draws: 100 x coverage
+    x the weight of the draws of larger TRENTo multiplicity (/drawn/mult) /
+    (selection_fraction x n_collided).  A draw whose multiplicity never came
+    back (status failed) takes centrality_ref, the list's smallest
+    centrality over the reference sets."""
+    mult, w = drawn["mult"], drawn["weight"]
+    known = collided & np.isfinite(mult)
+    order = np.sort(mult[known])
+    cum = np.concatenate([[0.0], np.cumsum(w[known][np.argsort(mult[known])])])
+    above = cum[-1] - cum[np.searchsorted(order, mult, side="right")]
+    cent = np.full(len(mult), np.nan)
+    norm = 100.0 * float(summary["coverage"]) / (staged * float(summary["n_collided"]))
+    cent[known] = above[known] * norm
+    rest = collided & ~known
+    if np.any(rest & ~failed):
+        raise ValueError(f"{h5_path}: events of a campaign-wide list without /drawn/mult")
+    if np.any(rest):
+        ref = drawn.get("centrality_ref")
+        if ref is None or not np.all(np.isfinite(ref[rest])):
+            raise ValueError(f"{h5_path}: failed draws without a multiplicity and without centrality_ref: "
+                             f"their selection bin is unknown (merge with a merge_qn.py that writes "
+                             f"/drawn/centrality_ref)")
+        cent[rest] = ref[rest]
+    return cent
 
 
 HBT_GRID = ("species", "rows", "kt_edges", "phi_edges", "q", "q_weight", "q_directions", "q_magnitudes",
