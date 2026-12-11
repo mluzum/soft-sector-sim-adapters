@@ -15,6 +15,7 @@ jobs:
       - run: pip install numpy h5py PyYAML
       - run: python tests/test_iebe_music.py
       - run: python tests/test_jetscape_qnvector.py
+      - run: python tests/test_ccake_smash.py
       - name: Campaign manifests parse and name existing files
         run: |
           python - <<'PY'
