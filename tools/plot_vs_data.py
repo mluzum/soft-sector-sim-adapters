@@ -72,6 +72,9 @@ def read_groups(path):
             for r in sorted(set(lr.tolist())):
                 ii = np.where(lr == r)[0]
                 e = g[f"exp_{r}"]
+                if "values" not in e:          # a record stored without experimental points
+                    print(f"skip {gk} exp_{r}: no experimental values in the output")
+                    continue
                 ev, ee = e["values"][:], e["errors"][:]
                 if len(ev) != len(ii):
                     print(f"skip {gk} exp_{r}: {len(ii)} labels, {len(ev)} data points")
