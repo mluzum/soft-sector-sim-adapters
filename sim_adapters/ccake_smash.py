@@ -48,6 +48,24 @@ exp(i n phi), n = 1 .. n_harm, all summed over the oversamples of the hydro
 event (``nsamples`` of them).  Particles outside the grid are not binned
 (their number is in ``meta``).
 
+Femtoscopy (option ``hbt``)
+---------------------------
+With ``hbt: true`` (or a dict of ``y_edges``, ``kt_edges``, ``n_phi``,
+``q_magnitudes``) the container carries the pair sums of like-sign pions
+(``"hbt"``, the 3D block of the analysis' ``analysis/hbt.py``): for each
+pion charge, rapidity bin, single-particle pT bin and lab azimuth bin,
+
+    S(q) = sum_i exp(i (q_out a_i + q_side b_i + q_long c_i) / hbarc)
+
+over the pions of all oversamples of the hydro event, at 13 directions x 20
+magnitudes of q, with each pion in its own LCMS: a = x_out - beta_T t',
+b = x_side, c = z' (t', z' boosted along z with beta = p_z / E).  These are
+invariant under free streaming, so the positions at the end of the SMASH
+run (columns 3-6) are used.  ``num`` = |S|^2 - N and ``pairs`` = N (N - 1),
+summed over the species of each row (pi+, pi-, both).  The pions of the
+adapter's own eta decays start at the eta's end-of-run position, far from
+the source (cτ of the eta is 1.5e5 fm): they belong to the halo.
+
 Binning a file takes a few seconds; the result is cached per file under
 ``cache_dir`` (compressed ``.npz``), keyed on the file's size and
 modification time, the grid, the seed and ``CACHE_VERSION``.
@@ -68,8 +86,8 @@ from pathlib import Path
 import numpy as np
 
 API_VERSION = 1
-__version__ = "0.1.0"
-CACHE_VERSION = 1
+__version__ = "0.2.0"
+CACHE_VERSION = 2
 
 COMBINED = 9999          # key of the charged-hadron grid in the per-file results
 
@@ -189,17 +207,23 @@ def three_body(rng, P, M, m1, m2, m3):
             _boost(-k1, np.hypot(q1, m2), P12, m12), p3)
 
 
-def finalize(pdg, p, rng):
+def finalize(pdg, p, rng, x=None):
     """Final state of one oversample: Sigma0 and eta decayed, K0/K0bar -> K0_S
-    with probability 1/2 (the others keep their id and are not binned)."""
+    with probability 1/2 (the others keep their id and are not binned).
+
+    ``x`` (optional, [n, 4]: t, x, y, z): the daughters get the position of
+    their parent; returned as a third array.
+    """
     pdg = pdg.copy()
-    out_pdg, out_p = [], []
+    out_pdg, out_p, out_x = [], [], []
     for s in (3212, -3212):
         sel = pdg == s
         if sel.any():
             lam, _ = two_body(rng, p[sel], STABLE[3212][0], STABLE[3122][0], 0.0)
             out_pdg.append(np.full(len(lam), 3122 if s > 0 else -3122))
             out_p.append(lam)
+            if x is not None:
+                out_x.append(x[sel])
             pdg[sel] = 0
     sel = np.flatnonzero(pdg == 221)
     if sel.size:
@@ -214,19 +238,118 @@ def finalize(pdg, p, rng):
                     if STABLE[d][1]:                    # pi0 and gamma are not binned
                         out_pdg.append(np.full(len(pd), d))
                         out_p.append(pd)
+                        if x is not None:
+                            out_x.append(x[ch])
         pdg[sel] = 0
     k0 = np.flatnonzero(np.abs(pdg) == 311)
     if k0.size:
         pdg[k0[rng.uniform(size=k0.size) < 0.5]] = 310
     keep = pdg != 0
-    return (np.concatenate([pdg[keep]] + out_pdg),
-            np.concatenate([p[keep]] + out_p))
+    res = (np.concatenate([pdg[keep]] + out_pdg), np.concatenate([p[keep]] + out_p))
+    if x is not None:
+        res += (np.concatenate([x[keep]] + out_x),)
+    return res
+
+
+# ── femtoscopy sums ─────────────────────────────────────────────────────────
+
+HBARC = 0.1973269804          # GeV fm
+HBT_SPECIES = (211, -211)
+HBT_ROWS = ((1, 0), (0, 1), (1, 1))
+HBT_DEFAULTS = {
+    "y_edges": (-1.0, -0.5, 0.0, 0.5, 1.0),
+    "kt_edges": (0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50, 0.55, 0.60,
+                 0.70, 0.75, 0.80, 1.00, 1.50, 2.00),
+    "n_phi": 12,
+    "q_magnitudes": (0.005, 0.015, 0.025, 0.035, 0.045, 0.055, 0.065, 0.075, 0.085, 0.095,
+                     0.12, 0.14, 0.16, 0.18, 0.20, 0.23, 0.26, 0.30, 0.40, 0.50),
+}
+
+
+def lebedev_half_directions():
+    """13 directions of half of the 26-point Lebedev rule (3 axes, 6 face
+    diagonals, 4 body diagonals) and their full-sphere weights (sum 1/2);
+    the order of the iEBE-MUSIC chain's standard output."""
+    s2, s3 = 1 / np.sqrt(2), 1 / np.sqrt(3)
+    d = [(1, 0, 0), (0, 1, 0), (0, 0, 1),
+         (s2, s2, 0), (s2, -s2, 0), (s2, 0, s2), (s2, 0, -s2), (0, s2, s2), (0, s2, -s2),
+         (s3, s3, s3), (s3, s3, -s3), (s3, -s3, s3), (s3, -s3, -s3)]
+    w = [1 / 21] * 3 + [4 / 105] * 6 + [27 / 840] * 4
+    return np.array(d, dtype=float), np.array(w)
+
+
+def q_points(mags):
+    """q [nq, 3] (out, side, long; q[i * n_mag + k] = mag[k] dir[i]), the d^3q
+    weight of each point and the shell edges (midway between magnitudes)."""
+    m = np.asarray(mags, dtype=float)
+    mid = 0.5 * (m[1:] + m[:-1])
+    edges = np.concatenate([[0.0], mid, [m[-1] + (m[-1] - mid[-1])]])
+    d, w = lebedev_half_directions()
+    vol = 4 * np.pi / 3 * (edges[1:] ** 3 - edges[:-1] ** 3)
+    return {"q": (m[None, :, None] * d[:, None, :]).reshape(-1, 3),
+            "q_weight": (w[:, None] * vol[None, :]).reshape(-1),
+            "q_directions": d, "q_magnitudes": m, "q_shell_edges": edges}
+
+
+def lcms_coordinates(p, x, mass):
+    """(a, b, c) = (x_out - beta_T t', x_side, z') of particles of momentum
+    ``p`` [n, 3] at ``x`` [n, 4] (t, x, y, z), each in its own LCMS."""
+    pt = np.hypot(p[:, 0], p[:, 1])
+    mt = np.hypot(pt, mass)
+    e = np.hypot(mt, p[:, 2])
+    bl, g = p[:, 2] / e, e / mt
+    t, z = x[:, 0], x[:, 3]
+    tp, zp = g * (t - bl * z), g * (z - bl * t)
+    xo = (x[:, 1] * p[:, 0] + x[:, 2] * p[:, 1]) / pt
+    xs = (x[:, 2] * p[:, 0] - x[:, 1] * p[:, 1]) / pt
+    return np.stack([xo - pt / mt * tp, xs, zp], axis=1)
+
+
+def hbt_sums(pdg, p, x, hcfg, chunk=20000) -> dict:
+    """``num`` [R, Y, K, F, nq], ``pairs`` [R, Y, K, F], ``N`` [Sp, Y, K, F] of
+    the like-sign pions of one hydro event (all its oversamples together)."""
+    ye, ke = np.asarray(hcfg["y_edges"]), np.asarray(hcfg["kt_edges"])
+    nf = int(hcfg["n_phi"])
+    q = q_points(hcfg["q_magnitudes"])["q"]
+    ny, nk, nq = len(ye) - 1, len(ke) - 1, len(q)
+    mass = STABLE[211][0]
+    sel = np.abs(pdg) == 211
+    pdg, p, x = pdg[sel], p[sel], x[sel]
+    pt = np.hypot(p[:, 0], p[:, 1])
+    y = np.arcsinh(p[:, 2] / np.hypot(pt, mass))
+    iy = np.searchsorted(ye, y, side="right") - 1
+    ik = np.searchsorted(ke, pt, side="right") - 1
+    phi = np.arctan2(p[:, 1], p[:, 0])
+    iphi = np.minimum(((phi + np.pi) / (2 * np.pi) * nf).astype(np.int64), nf - 1)
+    ok = (iy >= 0) & (iy < ny) & (ik >= 0) & (ik < nk)
+    isp = (pdg < 0).astype(np.int64)
+    cell = (((isp * ny + iy) * nk + ik) * nf + iphi)[ok]
+    abc = lcms_coordinates(p[ok], x[ok], mass)
+    n_cell = 2 * ny * nk * nf
+    order = np.argsort(cell, kind="stable")
+    cell, abc = cell[order], abc[order]
+    N = np.bincount(cell, minlength=n_cell).astype(np.float64)
+    S = np.zeros((n_cell, nq), dtype=np.complex128)
+    qh = q.T / HBARC
+    for s in range(0, len(cell), chunk):
+        c = cell[s:s + chunk]
+        ph = np.exp(1j * (abc[s:s + chunk] @ qh))
+        starts = np.flatnonzero(np.r_[True, c[1:] != c[:-1]])
+        S[c[starts]] += np.add.reduceat(ph, starts, axis=0)
+    shape = (2, ny, nk, nf)
+    N = N.reshape(shape)
+    num_s = (np.abs(S) ** 2).reshape(shape + (nq,)) - N[..., None]
+    rows = np.array(HBT_ROWS, dtype=float)
+    return {"num": np.einsum("rs,s...->r...", rows, num_s).astype(np.float32),
+            "pairs": np.einsum("rs,s...->r...", rows, N * (N - 1.0)),
+            "N": N}
 
 
 # ── binning ─────────────────────────────────────────────────────────────────
 
-def _grid_config(pt_edges, eta_edges, y_edges, n_harm, species, seed):
-    return {"pt_edges": [float(x) for x in pt_edges], "eta_edges": [float(x) for x in eta_edges],
+def _grid_config(pt_edges, eta_edges, y_edges, n_harm, species, seed, hbt=None):
+    return {"hbt": hbt,
+            "pt_edges": [float(x) for x in pt_edges], "eta_edges": [float(x) for x in eta_edges],
             "y_edges": [float(x) for x in y_edges], "n_harm": int(n_harm),
             "species": [int(s) for s in species], "seed": int(seed),
             "cache_version": CACHE_VERSION}
@@ -255,19 +378,24 @@ def _accumulate(rap, pt, phi, et, rap_edges, pt_edges, n_harm):
 
 def bin_file(path, event_id, cfg) -> dict:
     """Grids of one particle-list file: ``{pdg or COMBINED: {...}, 'nsamples', ...}``."""
-    rows, counts = read_particle_lists(path)
+    hcfg = cfg.get("hbt")
+    rows, counts = read_particle_lists(path, (0, 7, 8, 9) + ((2, 3, 4, 5) if hcfg else ()))
     pdg_all = np.rint(rows[:, 0]).astype(np.int64)
     unknown = np.setdiff1d(np.unique(pdg_all), list(STABLE))
     if unknown.size:
         raise FormatError(f"{path}: PDG ids not in the final-state table: {unknown.tolist()}")
     p_all = rows[:, 1:4]
-    pdgs, ps = [], []
+    x_all = rows[:, 4:8] if hcfg else None
+    pdgs, ps, xs = [], [], []
     start = 0
     for i, n in enumerate(counts):
         rng = np.random.default_rng([cfg["seed"], int(event_id), i])
-        a, b = finalize(pdg_all[start:start + n], p_all[start:start + n], rng)
-        pdgs.append(a)
-        ps.append(b)
+        sl = slice(start, start + n)
+        res = finalize(pdg_all[sl], p_all[sl], rng, None if x_all is None else x_all[sl])
+        pdgs.append(res[0])
+        ps.append(res[1])
+        if hcfg:
+            xs.append(res[2])
         start += n
     pdg, p = np.concatenate(pdgs), np.concatenate(ps)
 
@@ -290,6 +418,8 @@ def bin_file(path, event_id, cfg) -> dict:
     for s in cfg["species"]:
         m = pdg == s
         out[s] = _accumulate(y[m], pt[m], phi[m], et[m], ye, pe, nh)
+    if hcfg:
+        out["hbt"] = hbt_sums(pdg, p, np.concatenate(xs), hcfg)
     out["nsamples"] = int(counts.size)
     out["cent_mult"] = float((ch & (np.abs(eta) < 0.5)).sum()) / counts.size
     out["n_particles_read"] = int(rows.shape[0])
@@ -328,7 +458,8 @@ def _load(cache: Path, sig: str):
                 if "/" in name:
                     key, k = name.split("/")
                     v = z[name]
-                    res.setdefault(int(key), {})[k] = int(v) if k == "outside" else v
+                    key = key if key == "hbt" else int(key)
+                    res.setdefault(key, {})[k] = int(v) if k == "outside" else v
             return res
     except Exception:
         return None
@@ -371,6 +502,9 @@ class Simulation:
     ``pt_edges``, ``eta_max``/``eta_step``, ``y_max``/``y_step``, ``n_harm``
         The grids (defaults: 0-10 GeV, |eta| < 6 and |y| < 5 in steps of
         0.1, harmonics 1-10).
+    ``hbt``
+        ``true`` or a dict overriding ``HBT_DEFAULTS``: add the femtoscopy
+        pair sums of like-sign pions (see the module docstring).
     ``anchor``
         Centrality anchor of every design point, e.g. ``{f: 0.05}`` for a
         sample that is the most central 5 % of the cross section.
@@ -385,7 +519,7 @@ class Simulation:
     def __init__(self, data_root, package_dir=None, *, sets, variants=None,
                  event_pattern=r"AMPT_evt(\d+)$", species=DEFAULT_SPECIES,
                  pt_edges=None, eta_max=6.0, eta_step=0.1, y_max=5.0, y_step=0.1,
-                 n_harm=10, anchor=None, cache_dir="cache", seed=20260101,
+                 n_harm=10, hbt=None, anchor=None, cache_dir="cache", seed=20260101,
                  workers=None, max_events=None):
         self.data_root = Path(data_root)
         self.package_dir = Path(package_dir) if package_dir is not None else None
@@ -403,8 +537,16 @@ class Simulation:
             n = int(round(mx / step))
             return np.round(np.arange(-n, n + 1) * step, 10)
 
+        hcfg = None
+        if hbt:
+            over = {} if hbt is True else dict(hbt)
+            bad = set(over) - set(HBT_DEFAULTS)
+            if bad:
+                raise ValueError(f"hbt options {sorted(bad)}: one of {sorted(HBT_DEFAULTS)}")
+            hcfg = {k: over.get(k, v) for k, v in HBT_DEFAULTS.items()}
+            hcfg = {k: int(v) if k == "n_phi" else [float(a) for a in v] for k, v in hcfg.items()}
         self.cfg = _grid_config(pe, sym(eta_max, eta_step), sym(y_max, y_step),
-                                n_harm, species, seed)
+                                n_harm, species, seed, hcfg)
         self._anchor = anchor
         if cache_dir is None:
             self.cache_dir = None
@@ -500,8 +642,16 @@ class Simulation:
         combined = grid(COMBINED, "eta_edges")
         outside = {str(k): int(sum(r[k]["outside"] for _, r in good))
                    for k in [COMBINED] + list(species)}
+        hbt = None
+        hcfg = self.cfg["hbt"]
+        if hcfg:
+            nf = hcfg["n_phi"]
+            hbt = {k: np.stack([r["hbt"][k] for _, r in good]) for k in ("num", "pairs", "N")}
+            hbt.update(species=list(HBT_SPECIES), rows=np.array(HBT_ROWS),
+                       kt_edges=np.array(hcfg["kt_edges"]), y_edges=np.array(hcfg["y_edges"]),
+                       phi_edges=np.linspace(-np.pi, np.pi, nf + 1), **q_points(hcfg["q_magnitudes"]))
         return {
-            "species": species, "combined": combined,
+            "species": species, "combined": combined, **({"hbt": hbt} if hbt else {}),
             "meta": {
                 "event_ids": ids,
                 "set": self.sets[int(design_point)],
