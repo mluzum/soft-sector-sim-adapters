@@ -178,6 +178,61 @@ def test_cache_variants_and_workers():
             raise AssertionError("unknown variant accepted")
 
 
+def test_proton_feeddown():
+    rng = np.random.default_rng(11)
+    mp_, mpi, mK = cs.STABLE[2212][0], cs.STABLE[211][0], cs.STABLE[321][0]
+    # one decay: Lambda -> p pi- conserves four-momentum
+    P = rng.normal(0.0, 0.8, (2000, 3))
+    kp, kpi = cs.two_body(rng, P, cs.STABLE[3122][0], mp_, mpi)
+    np.testing.assert_allclose(kp + kpi, P, atol=1e-12)
+    np.testing.assert_allclose(np.sqrt(mp_**2 + (kp**2).sum(1)) + np.sqrt(mpi**2 + (kpi**2).sum(1)),
+                               np.sqrt(cs.STABLE[3122][0]**2 + (P**2).sum(1)), rtol=1e-12)
+    # branching fractions and chains, per parent
+    n = 40000
+    chain = {3122: 0.639, 3222: 0.5157, 3312: 0.99887 * 0.639, 3322: 0.99524 * 0.639,
+             3334: (0.678 + 0.236 * 0.99524 + 0.086 * 0.99887) * 0.639, 2212: 0.0, 3112: 0.0, 211: 0.0}
+    for parent, expect in chain.items():
+        for sign in (1, -1):
+            pdg = np.full(n, sign * parent)
+            p = rng.normal(0.0, 0.6, (n, 3))
+            a, b = cs.feeddown_protons(pdg, p, rng)
+            assert set(a.tolist()) <= {sign * 2212} and len(a) == len(b)
+            assert abs(len(a) / n - expect) < 4 * np.sqrt(max(expect * (1 - expect), 1e-9) / n) + 1e-9, (parent, len(a) / n)
+    # a decay proton takes most of the momentum of a fast Lambda
+    a, b = cs.feeddown_protons(np.full(n, 3122), np.tile([0.0, 0.0, 20.0], (n, 1)), rng)
+    assert 0.75 < b[:, 2].mean() / 20.0 < 0.95
+    # the variant: only the proton grids change, by the decay protons
+    with tempfile.TemporaryDirectory() as tmp:
+        _set(tmp, "SET_A", [0, 1], rng, pdgs=[2212, -2212, 3122, -3122, 3222, 3312, 3334, 211, 3212], n=3000)
+        cache = Path(tmp) / "cache"
+        sim = _open(tmp, cache_dir=str(cache))
+        base, fd = sim.load(0, "transport"), sim.load(0, "transport_feeddown")
+        again = _open(tmp, cache_dir=str(cache), workers=2).load(0, "transport_feeddown")   # cache, processes
+        assert fd["meta"]["variant"] == "transport_feeddown" and "proton_feeddown" in fd["meta"]
+        assert len(list(cache.rglob("*transport_feeddown*.npz"))) == 2
+        for s in cs.DEFAULT_SPECIES:
+            same = s not in (2212, -2212)
+            for k in ("Qn", "sum_pt", "sum_ET"):
+                assert np.array_equal(fd["species"][s][k], base["species"][s][k]) == same, (s, k)
+                np.testing.assert_array_equal(fd["species"][s][k], again["species"][s][k])
+        np.testing.assert_array_equal(fd["combined"]["Qn"], base["combined"]["Qn"])
+        cnt = lambda c, s: c["species"][s]["Qn"][..., 0].real.sum() + c["meta"]["n_outside_grid"][str(s)]
+        # per sample of 3000 over 9 ids: Lambda (+ Sigma0), Sigma+, Xi-, Omega- feed the protons
+        per = 2 * NSAMP * 3000 / 9
+        expect = per * (2 * chain[3122] + chain[3222] + chain[3312] + chain[3334])
+        got = cnt(fd, 2212) - cnt(base, 2212)
+        assert abs(got - expect) < 5 * np.sqrt(expect), (got, expect)
+        got = cnt(fd, -2212) - cnt(base, -2212)
+        assert abs(got - per * chain[3122]) < 5 * np.sqrt(per), got
+        try:
+            _open(tmp, proton_feeddown={"transport": "decays"})
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("a feed-down variant named like a base variant accepted")
+        assert _open(tmp, proton_feeddown={}).feeddown == {}
+
+
 def test_format_checks():
     rng = np.random.default_rng(5)
     with tempfile.TemporaryDirectory() as tmp:

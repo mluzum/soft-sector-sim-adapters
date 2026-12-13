@@ -66,6 +66,26 @@ summed over the species of each row (pi+, pi-, both).  The pions of the
 adapter's own eta decays start at the eta's end-of-run position, far from
 the source (cτ of the eta is 1.5e5 fm): they belong to the halo.
 
+Inclusive protons (variants ``<variant>_feeddown``)
+--------------------------------------------------
+Some measurements keep the protons of weak decays (STAR's inclusive p and
+pbar of the beam energy scan).  For those, each variant has a companion
+``<variant>_feeddown`` whose 2212 and -2212 grids hold, in addition, the
+protons of
+
+- Lambda -> p pi- (63.9 %), with the Lambda of the Sigma0 above;
+- Sigma+ -> p pi0 (51.57 %);
+- Xi- -> Lambda pi- (99.887 %) and Xi0 -> Lambda pi0 (99.524 %);
+- Omega- -> Lambda K- (67.8 %), Xi0 pi- (23.6 %), Xi- pi0 (8.6 %),
+
+and the charge conjugates, the daughters decaying in turn (two-body,
+isotropic).  Every such proton is counted, wherever its parent decays: an
+upper bound for an experiment that selects on the distance of closest
+approach.  All other grids, the charged-hadron grid and the femtoscopy
+sums are those of the base variant (no weak decays): only the proton grids
+differ.  The decay protons are binned from a second pass over the files,
+cached separately, so the base variant's cache is not touched.
+
 Binning a file takes a few seconds; the result is cached per file under
 ``cache_dir`` (compressed ``.npz``), keyed on the file's size and
 modification time, the grid, the seed and ``CACHE_VERSION``.
@@ -86,7 +106,7 @@ from pathlib import Path
 import numpy as np
 
 API_VERSION = 1
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 CACHE_VERSION = 2
 
 COMBINED = 9999          # key of the charged-hadron grid in the per-file results
@@ -110,6 +130,15 @@ DEFAULT_SPECIES = (211, -211, 321, -321, 2212, -2212, 3122, -3122,
                    3312, -3312, 3334, -3334, 310)
 
 ETA_BR = ((0.229, (211, -211, 111)), (0.042, (211, -211, 22)))
+
+# Weak decays that end in a proton: parent -> ((branching fraction, (baryon, meson)), ...).
+WEAK_TO_PROTON = {
+    3334: ((0.678, (3122, -321)), (0.236, (3322, -211)), (0.086, (3312, 111))),
+    3312: ((0.99887, (3122, -211)),),
+    3322: ((0.99524, (3122, 111)),),
+    3222: ((0.5157, (2212, 111)),),
+    3122: ((0.639, (2212, -211)),),
+}
 
 VARIANT_FILES = {"transport": "particle_lists_transport.oscar",
                  "decays": "particle_lists_decays.oscar"}
@@ -249,6 +278,33 @@ def finalize(pdg, p, rng, x=None):
     if x is not None:
         res += (np.concatenate([x[keep]] + out_x),)
     return res
+
+
+def feeddown_protons(pdg, p, rng):
+    """Protons of the weak decays of ``WEAK_TO_PROTON`` (and antiprotons of
+    the charge conjugates) of a final state ``pdg``, ``p``: (ids, momenta)."""
+    out_pdg, out_p = [], []
+    for sign in (1, -1):
+        pool = {}
+        for parent, channels in WEAK_TO_PROTON.items():        # parents before their daughters
+            P = np.concatenate([p[pdg == sign * parent]] + pool.pop(parent, []))
+            if not len(P):
+                continue
+            u = rng.uniform(size=len(P))
+            lo = 0.0
+            for br, (baryon, meson) in channels:
+                ch = (u >= lo) & (u < lo + br)
+                lo += br
+                if ch.any():
+                    k, _ = two_body(rng, P[ch], STABLE[parent][0], STABLE[baryon][0], STABLE[abs(meson)][0])
+                    if baryon == 2212:
+                        out_pdg.append(np.full(len(k), sign * 2212))
+                        out_p.append(k)
+                    else:
+                        pool.setdefault(baryon, []).append(k)
+    if not out_p:
+        return np.zeros(0, dtype=np.int64), np.zeros((0, 3))
+    return np.concatenate(out_pdg), np.concatenate(out_p)
 
 
 # ── femtoscopy sums ─────────────────────────────────────────────────────────
@@ -426,6 +482,43 @@ def bin_file(path, event_id, cfg) -> dict:
     return out
 
 
+def bin_feeddown(path, event_id, cfg) -> dict:
+    """Grids of the weak-decay protons of one file: ``{2212: {...}, -2212: {...}, ...}``.
+
+    The final state is rebuilt with the seeds of :func:`bin_file`, so the
+    Lambda of the Sigma0 decays are the ones binned there."""
+    rows, counts = read_particle_lists(path, (0, 7, 8, 9))
+    pdg_all = np.rint(rows[:, 0]).astype(np.int64)
+    unknown = np.setdiff1d(np.unique(pdg_all), list(STABLE))
+    if unknown.size:
+        raise FormatError(f"{path}: PDG ids not in the final-state table: {unknown.tolist()}")
+    pdgs, ps = [], []
+    start = 0
+    for i, n in enumerate(counts):
+        sl = slice(start, start + n)
+        fpdg, fp = finalize(pdg_all[sl], rows[sl, 1:4], np.random.default_rng([cfg["seed"], int(event_id), i]))
+        a, b = feeddown_protons(fpdg, fp, np.random.default_rng([cfg["seed"], int(event_id), i, 1]))
+        pdgs.append(a)
+        ps.append(b)
+        start += n
+    pdg, p = np.concatenate(pdgs), np.concatenate(ps)
+    mass = STABLE[2212][0]
+    pt = np.hypot(p[:, 0], p[:, 1])
+    phi = np.arctan2(p[:, 1], p[:, 0])
+    eta = np.arcsinh(p[:, 2] / np.maximum(pt, 1e-12))
+    y = np.arcsinh(p[:, 2] / np.hypot(pt, mass))
+    et = np.hypot(pt, mass) * np.cosh(y) / np.cosh(eta)
+    pe, ye = np.asarray(cfg["pt_edges"]), np.asarray(cfg["y_edges"])
+    out = {}
+    for s in (2212, -2212):
+        m = pdg == s
+        out[s] = _accumulate(y[m], pt[m], phi[m], et[m], ye, pe, cfg["n_harm"])
+    out["nsamples"] = int(counts.size)
+    out["cent_mult"] = 0.0
+    out["n_particles_read"] = int(rows.shape[0])
+    return out
+
+
 # ── cache ───────────────────────────────────────────────────────────────────
 
 def _signature(path: Path, cfg: dict) -> str:
@@ -474,7 +567,7 @@ def _worker(args):
             res = _load(Path(cache), sig)
             if res is not None:
                 return event_id, res, None
-        res = bin_file(path, event_id, cfg)
+        res = (bin_feeddown if cfg.get("feeddown") else bin_file)(path, event_id, cfg)
         if cache is not None:
             _save(Path(cache), res, sig)
         return event_id, res, None
@@ -494,6 +587,10 @@ class Simulation:
     ``variants``
         ``{variant: file name}`` inside an event directory (default: the
         transport and decays lists); the first is the default variant.
+    ``proton_feeddown``
+        ``{variant: base variant}``: variants whose proton and antiproton
+        grids include weak-decay protons (default: ``<v>_feeddown`` for
+        every variant ``v``; ``{}`` for none).  See the module docstring.
     ``event_pattern``
         Regular expression of the event directories; its group 1 is the
         event id (default ``AMPT_evt(\\d+)$``).
@@ -517,7 +614,7 @@ class Simulation:
     """
 
     def __init__(self, data_root, package_dir=None, *, sets, variants=None,
-                 event_pattern=r"AMPT_evt(\d+)$", species=DEFAULT_SPECIES,
+                 proton_feeddown=None, event_pattern=r"AMPT_evt(\d+)$", species=DEFAULT_SPECIES,
                  pt_edges=None, eta_max=6.0, eta_step=0.1, y_max=5.0, y_step=0.1,
                  n_harm=10, hbt=None, anchor=None, cache_dir="cache", seed=20260101,
                  workers=None, max_events=None):
@@ -525,6 +622,11 @@ class Simulation:
         self.package_dir = Path(package_dir) if package_dir is not None else None
         self.sets = {int(k): str(v) for k, v in dict(sets).items()}
         self.variants = dict(variants) if variants else dict(VARIANT_FILES)
+        self.feeddown = ({f"{v}_feeddown": v for v in self.variants} if proton_feeddown is None
+                         else {str(k): str(v) for k, v in dict(proton_feeddown).items()})
+        bad = [k for k, v in self.feeddown.items() if v not in self.variants or k in self.variants]
+        if bad:
+            raise ValueError(f"proton_feeddown {bad}: a new name for each, based on one of {list(self.variants)}")
         self.event_re = re.compile(event_pattern)
         unknown = [s for s in species if int(s) != 310 and int(s) not in STABLE]
         if unknown:
@@ -560,6 +662,9 @@ class Simulation:
         self.workers = workers
         self.max_events = max_events
         self._cfg_hash = hashlib.sha1(json.dumps(self.cfg, sort_keys=True).encode()).hexdigest()[:10]
+        self.fd_cfg = {"feeddown": 1, **{k: self.cfg[k] for k in ("pt_edges", "y_edges", "n_harm", "seed",
+                                                                   "cache_version")}}
+        self._fd_hash = hashlib.sha1(json.dumps(self.fd_cfg, sort_keys=True).encode()).hexdigest()[:10]
 
     # sources -----------------------------------------------------------------
     def design_points(self) -> list[int]:
@@ -568,9 +673,9 @@ class Simulation:
     def _file_name(self, variant) -> tuple[str, str]:
         if variant is None:
             variant = next(iter(self.variants))
-        if variant not in self.variants:
-            raise ValueError(f"unknown variant {variant!r} (have {list(self.variants)})")
-        return variant, self.variants[variant]
+        if variant not in self.variants and variant not in self.feeddown:
+            raise ValueError(f"unknown variant {variant!r} (have {list(self.variants) + list(self.feeddown)})")
+        return variant, self.variants[self.feeddown.get(variant, variant)]
 
     def _events(self, design_point: int, variant=None) -> list[tuple[int, Path]]:
         if int(design_point) not in self.sets:
@@ -602,20 +707,37 @@ class Simulation:
         if not events:
             raise FileNotFoundError(
                 f"no event with a {variant} list under {self.data_root / self.sets[int(design_point)]}")
-        jobs = []
-        for eid, path in events:
-            cache = None
-            if self.cache_dir is not None:
-                cache = (self.cache_dir / self.sets[int(design_point)]
-                         / f"{path.parent.name}_{variant}_{self._cfg_hash}.npz")
-            jobs.append((str(path), eid, self.cfg, None if cache is None else str(cache)))
-        workers = self.workers or min(8, os.cpu_count() or 1)
-        if workers > 1 and len(jobs) > 1:
-            import multiprocessing as mp
-            with mp.get_context("spawn").Pool(min(workers, len(jobs))) as pool:
-                results = pool.map(_worker, jobs, chunksize=1)
-        else:
-            results = [_worker(j) for j in jobs]
+        base = self.feeddown.get(variant, variant)
+
+        def run(cfg, name, tag):
+            jobs = []
+            for eid, path in events:
+                cache = None
+                if self.cache_dir is not None:
+                    cache = (self.cache_dir / self.sets[int(design_point)]
+                             / f"{path.parent.name}_{name}_{tag}.npz")
+                jobs.append((str(path), eid, cfg, None if cache is None else str(cache)))
+            workers = self.workers or min(8, os.cpu_count() or 1)
+            if workers > 1 and len(jobs) > 1:
+                import multiprocessing as mp
+                with mp.get_context("spawn").Pool(min(workers, len(jobs))) as pool:
+                    return pool.map(_worker, jobs, chunksize=1)
+            return [_worker(j) for j in jobs]
+
+        results = run(self.cfg, base, self._cfg_hash)
+        if variant in self.feeddown:                    # add the weak-decay protons to the proton grids
+            extra = {eid: (res, err) for eid, res, err in run(self.fd_cfg, variant, self._fd_hash)}
+            merged = []
+            for eid, res, err in results:
+                fd, fd_err = extra[eid]
+                if res is not None and fd is not None:
+                    for s in (2212, -2212):
+                        if s in res:
+                            g = res[s] = dict(res[s])
+                            for k in ("Qn", "sum_pt", "sum_pt2", "sum_ET", "outside"):
+                                g[k] = g[k] + fd[s][k]
+                merged.append((eid, res if fd is not None else None, err or fd_err))
+            results = merged
 
         skipped = [(eid, err) for eid, res, err in results if res is None]
         for eid, err in skipped:
@@ -665,6 +787,10 @@ class Simulation:
                 "decays_in_adapter": ["Sigma0 -> Lambda gamma",
                                       "eta -> pi+ pi- pi0 (22.9 %), pi+ pi- gamma (4.2 %)",
                                       "K0, K0bar -> K0_S with probability 1/2"],
+                **({"proton_feeddown": "2212 and -2212 grids include the protons of the weak decays of "
+                                       "Lambda, Sigma+, Xi and Omega (all of them, no distance cut); "
+                                       "every other grid is without weak decays"}
+                   if variant in self.feeddown else {}),
                 "seed": self.cfg["seed"],
                 "adapter": f"ccake_smash {__version__}",
             },
